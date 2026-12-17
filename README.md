@@ -3,9 +3,11 @@ Kafka streaming pipeline: Wikimedia recent changes -> Postgres -> dbt -> Metabas
 
 ## Run Kafka locally
 
-Requires Docker with Compose v2. The broker is a single-node KRaft cluster (no ZooKeeper) listening on `127.0.0.1:9092`.
+Requires Docker with Compose v2. The broker is a single-node KRaft cluster (no ZooKeeper). It listens on `127.0.0.1:9092` for clients on your machine, and on `kafka:29092` for other containers in the compose network (see [Run the producer in Docker](#run-the-producer-in-docker)).
 
-Start the broker and wait until it is healthy:
+Topic auto-creation is disabled, so every topic must be created explicitly before anything writes to it.
+
+Start only the broker and wait until it is healthy:
 
 ```sh
 docker compose up -d --wait kafka
@@ -91,7 +93,7 @@ If the connection drops, the script retries with exponential backoff (1s, 2s, 4s
 
 Install dependencies as above, and start the broker (see [Run Kafka locally](#run-kafka-locally)).
 
-Create the topic explicitly with 3 partitions. The broker would auto-create it on first write, but with its default settings rather than ours:
+Create the topic with 3 partitions. The broker has auto-creation turned off, so the producer fails with `UNKNOWN_TOPIC_OR_PARTITION` until it exists:
 
 ```sh
 docker compose exec kafka /opt/kafka/bin/kafka-topics.sh \
@@ -130,6 +132,38 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
   --from-beginning --max-messages 5 \
   --formatter-property print.key=true --formatter-property print.partition=true
 ```
+
+## Run the producer in Docker
+
+The whole pipeline so far can run in containers instead of a local virtualenv:
+
+```sh
+docker compose up --build -d
+```
+
+This starts three services, in order:
+
+1. `kafka`: the broker, started first and checked until healthy.
+2. `kafka-init`: a one-shot container that creates the `recentchange` topic (3 partitions, `--if-not-exists`, so re-running it is harmless) and exits.
+3. `producer`: built from the `Dockerfile`, started only after `kafka-init` exits successfully. It runs continuously (no `--count`) and restarts automatically unless you stop it.
+
+Inside the compose network the producer connects to `kafka:29092`, not `localhost:9092`. `WIKI_USER_AGENT` is taken from `.env` if you have one. The producer publishes no ports.
+
+Follow the producer's stats lines:
+
+```sh
+docker compose logs -f producer
+```
+
+Read messages from the host with the console consumer command above. Restart the producer with `docker compose restart producer`. On stop it flushes in-flight messages, just like Ctrl-C locally, and on start it reconnects to the stream from the current position, so events published while it was down are not backfilled.
+
+Stop everything (add `-v` to also delete the topic data):
+
+```sh
+docker compose down
+```
+
+To stop just the producer and keep the broker running for local work: `docker compose stop producer`.
 
 ## Run the tests
 
