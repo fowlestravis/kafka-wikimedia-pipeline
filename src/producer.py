@@ -8,6 +8,7 @@ Usage:
 import argparse
 import json
 import os
+import signal
 import sys
 import time
 
@@ -98,7 +99,13 @@ def produce(producer, topic, event, stats):
     stats.produced += 1
 
 
+def raise_keyboard_interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
 def main():
+    # `docker stop` sends SIGTERM; treat it like Ctrl-C so we flush before exiting.
+    signal.signal(signal.SIGTERM, raise_keyboard_interrupt)
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
