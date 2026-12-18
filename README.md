@@ -133,6 +133,60 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
   --formatter-property print.key=true --formatter-property print.partition=true
 ```
 
+## Consume the topic
+
+`src/consumer.py` reads the `recentchange` topic and prints one line per message. It doesn't write anywhere yet.
+
+Install dependencies as above, start the broker, create the topic and run the producer (see [Produce the stream into Kafka](#produce-the-stream-into-kafka)) so there is something to read. Then, in another terminal:
+
+```sh
+python src/consumer.py             # run until Ctrl-C
+python src/consumer.py --count 10  # stop after 10 messages
+```
+
+Each line shows partition, offset, key (the wiki), change type, user, and page title:
+
+```
+p1 @3        enwiki         log        ExampleUser -> Some article
+```
+
+Lines starting with `[rebalance]` show partitions this consumer gained or lost:
+
+```
+[rebalance] gained recentchange[0,1,2]
+```
+
+The consumer joins the consumer group `recentchange-printer` and commits its position after every message it prints, so a restart picks up where the last run stopped instead of starting over. The first run of a group starts from the oldest message in the topic.
+
+To see the group split the work, start a second consumer in another terminal. With 3 partitions, one consumer gives up a partition to the other:
+
+```
+[rebalance] lost recentchange[0]
+```
+
+Stop it with Ctrl-C (or `kill`, which sends SIGTERM). It finishes the message in hand, commits it, and leaves the group, so the other consumer takes over its partitions straight away.
+
+To read the topic from the beginning again, use a new group name, which has no committed position yet:
+
+```sh
+KAFKA_GROUP_ID=recentchange-printer-2 python src/consumer.py --count 10
+```
+
+Check the group's committed position and lag per partition:
+
+```sh
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group recentchange-printer
+```
+
+Settings come from the environment or `.env` (see `.env.example`):
+
+| Variable | Default |
+| --- | --- |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` |
+| `KAFKA_TOPIC` | `recentchange` |
+| `KAFKA_GROUP_ID` | `recentchange-printer` |
+
 ## Run the producer in Docker
 
 The whole pipeline so far can run in containers instead of a local virtualenv:
