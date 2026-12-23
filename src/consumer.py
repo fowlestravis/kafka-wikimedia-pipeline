@@ -19,6 +19,18 @@ DEFAULT_TOPIC = "recentchange"
 DEFAULT_GROUP_ID = "recentchange-printer"
 POLL_TIMEOUT = 1.0  # seconds; also how often we notice a shutdown request
 
+# Commit errors that mean "the group is rebalancing, or already has without
+# us": our generation is stale, or we've been removed from the group. Skipping
+# the commit loses nothing. If we keep the partition, our next successful
+# commit covers this offset too (commits are a position, not per message). If
+# the partition moves, its new owner resumes from the last committed offset
+# and reads this message again.
+REBALANCE_COMMIT_ERRORS = {
+    KafkaError.ILLEGAL_GENERATION,
+    KafkaError.UNKNOWN_MEMBER_ID,
+    KafkaError.REBALANCE_IN_PROGRESS,
+}
+
 
 def _text(value):
     """Decode bytes for display; None becomes "-"."""
@@ -96,6 +108,61 @@ def make_consumer(bootstrap_servers, group_id):
     )
 
 
+def commit(consumer, msg):
+    """Commit msg's offset synchronously. Return False if a rebalance got in the way.
+
+    A rebalance-related failure is printed and swallowed, and the consumer keeps
+    going: at worst the message is delivered again (see REBALANCE_COMMIT_ERRORS).
+    Any other error is raised.
+    """
+    try:
+        # Commits offset msg.offset() + 1: "next time, start after this one".
+        consumer.commit(message=msg, asynchronous=False)
+        return True
+    except KafkaException as e:
+        error = e.args[0] if e.args else None
+        if not isinstance(error, KafkaError) or error.code() not in REBALANCE_COMMIT_ERRORS:
+            raise
+        print(
+            f"[commit skipped] p{msg.partition()} @{msg.offset()}: {error.str()} "
+            f"({error.name()}); may be redelivered",
+            flush=True,
+        )
+        return False
+
+
+def consume(consumer, shutdown, count=None, progress=None):
+    """Poll, print and commit until shutdown is requested or `count` messages are printed.
+
+    Returns the number of messages printed. `progress`, if given, is a
+    one-element list kept up to date with that number, so the caller can still
+    report it if this raises.
+    """
+    printed = 0
+    while not shutdown.requested:
+        msg = consumer.poll(POLL_TIMEOUT)
+        if msg is None:
+            continue
+        if msg.error():
+            if msg.error().fatal():
+                raise KafkaException(msg.error())
+            if msg.error().code() != KafkaError._PARTITION_EOF:
+                print(f"[error] {msg.error()}", file=sys.stderr)
+            continue
+
+        print(
+            format_line(msg.partition(), msg.offset(), msg.key(), msg.value()),
+            flush=True,
+        )
+        commit(consumer, msg)
+        printed += 1
+        if progress is not None:
+            progress[0] = printed
+        if count is not None and printed >= count:
+            break
+    return printed
+
+
 class Shutdown:
     """Set by SIGINT/SIGTERM; the poll loop checks it between messages."""
 
@@ -121,7 +188,7 @@ def main():
     group_id = os.environ.get("KAFKA_GROUP_ID") or DEFAULT_GROUP_ID
 
     # Ctrl-C (SIGINT) and `docker stop`/`kill` (SIGTERM) only set a flag, so the
-    # message in hand is always printed *and* committed before we leave.
+    # message in hand is always printed and its commit attempted before we leave.
     shutdown = Shutdown()
     signal.signal(signal.SIGINT, shutdown.request)
     signal.signal(signal.SIGTERM, shutdown.request)
@@ -133,35 +200,16 @@ def main():
         file=sys.stderr,
     )
 
-    printed = 0
+    printed = [0]  # updated by consume(), so it's right even if consume() raises
     try:
-        while not shutdown.requested:
-            msg = consumer.poll(POLL_TIMEOUT)
-            if msg is None:
-                continue
-            if msg.error():
-                if msg.error().fatal():
-                    raise KafkaException(msg.error())
-                if msg.error().code() != KafkaError._PARTITION_EOF:
-                    print(f"[error] {msg.error()}", file=sys.stderr)
-                continue
-
-            print(
-                format_line(msg.partition(), msg.offset(), msg.key(), msg.value()),
-                flush=True,
-            )
-            # Commits offset msg.offset() + 1: "next time, start after this one".
-            consumer.commit(message=msg, asynchronous=False)
-            printed += 1
-            if args.count is not None and printed >= args.count:
-                break
+        consume(consumer, shutdown, args.count, progress=printed)
     finally:
         if shutdown.requested:
             print("\nShutting down...", file=sys.stderr)
         # Leave the group now, so its partitions are handed to other members
         # right away instead of after the session times out.
         consumer.close()
-        print(f"Printed {printed} message(s)", file=sys.stderr)
+        print(f"Printed {printed[0]} message(s)", file=sys.stderr)
 
 
 if __name__ == "__main__":
