@@ -158,6 +158,14 @@ Lines starting with `[rebalance]` show partitions this consumer gained or lost:
 
 The consumer joins the consumer group `recentchange-printer` and commits its position after every message it prints, so a restart picks up where the last run stopped instead of starting over. The first run of a group starts from the oldest message in the topic.
 
+If a commit lands in the middle of a rebalance, the broker rejects it. The consumer prints a line like this and carries on:
+
+```
+[commit skipped] p0 @1234: Commit failed: Broker: Specified group generation id is not valid (ILLEGAL_GENERATION); may be redelivered
+```
+
+Nothing is lost. If this consumer keeps the partition, its next commit covers the skipped offset too. If the partition moves, the consumer that gets it starts from the last committed offset, so it prints that message again. Delivery is at-least-once: a message can appear twice, but none is skipped.
+
 To see the group split the work, start a second consumer in another terminal. With 3 partitions, one consumer gives up a partition to the other:
 
 ```
